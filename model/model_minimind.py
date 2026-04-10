@@ -59,6 +59,9 @@ class RMSNorm(torch.nn.Module):
         return (self.weight * self.norm(x.float())).type_as(x)
 
 def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float = 1e6, rope_scaling: dict = None):
+    # RoPE逆频率公式（向量化）: freqs_i = 1 / (rope_base^(2i/dim)), i=0..(dim/2-1)
+    # 默认 dim=96 时，freqs 为一维长度48；后续与位置t做 outer 得到 [end,48]，再扩展为 cos/sin 的 [end,96]
+    # 其中 [: (dim // 2)] 是切片，表示“取前 dim//2 个元素”（这里用于确保频率数量为半维）
     freqs, attn_factor = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim)), 1.0
     if rope_scaling is not None: # YaRN: f'(i) = f(i)((1-γ) + γ/s), where γ∈[0,1] is linear ramp
         orig_max, factor, beta_fast, beta_slow, attn_factor = (
@@ -206,14 +209,21 @@ class MiniMindModel(nn.Module):
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
 
     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, **kwargs):
+        # input_ids 一般为 [batch_size, seq_length]；预训练默认 train_pretrain：batch_size=32、max_seq_len=340 → 常见 torch.Size([32, 340])，末 batch 可能更小
         batch_size, seq_length = input_ids.shape
         if hasattr(past_key_values, 'layers'): past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
         start_pos = past_key_values[0][0].shape[1] if past_key_values[0] is not None else 0
+        # 默认预训练配置下，hidden_states 常见形状为 [32, 340, 768]（末 batch 可能导致第一维 < 32）
         hidden_states = self.dropout(self.embed_tokens(input_ids))
+        # 默认预训练配置下，position_embeddings = (cos, sin)，两者常见形状均为 [340, 96]
+        # 其中 head_dim=96 表示每个 head 96 维；RoPE 实际按两维一组旋转，所以等价于每个位置有 48 对独立 sin/cos
+        # 例：hidden_states=[32,340,768] -> q/k reshape 后约为 [32,340,8,96]，与 position 的 [340,96] 在 (seq,dim) 上对齐
         position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
         presents = []
+        # 这里按层串行遍历（默认8层）；每一层内部再并行做多头注意力（默认8个Q头）与FFN/MoE计算
         for layer, past_key_value in zip(self.layers, past_key_values):
+            # 调用一个完整的 Transformer Block：self-attn + FFN/MoE（含残差与归一化）
             hidden_states, present = layer(
                 hidden_states,
                 position_embeddings,
@@ -221,8 +231,12 @@ class MiniMindModel(nn.Module):
                 use_cache=use_cache,
                 attention_mask=attention_mask
             )
+            # present 是该层当前步新产生的 KV 缓存；仅在同一次推理/生成会话中用于后续 token 加速
+            # 该缓存是临时运行态，不会作为训练得到的持久参数写入模型权重
             presents.append(present)
+        # 这里是最终输出的 RMSNorm；与各层内的 input/post-attention RMSNorm 公式相同，但参数实例彼此独立
         hidden_states = self.norm(hidden_states)
+        # MoE 路由辅助损失（负载均衡项）按层求和；训练时会与主 CE loss 相加，一起参与反向传播
         aux_loss = sum([l.mlp.aux_loss for l in self.layers if isinstance(l.mlp, MOEFeedForward)], hidden_states.new_zeros(1).squeeze())
         return hidden_states, presents, aux_loss
 
@@ -237,11 +251,16 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
     
     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
         hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
+        # 训练默认 logits_to_keep=0（保留全序列位置用于CE损失）；推理时可传入只保留末尾若干位置（如最后1个token）
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        # 默认训练下（B=32,S=340,H=768,V=6400）：hidden_states[:, slice_indices, :] 约为 [32,340,768]，lm_head后 logits 约为 [32,340,6400]
+        # lm_head 本质是词表读出线性层（默认可看作 nn.Linear(768, 6400)），把每个位置的hidden映射为词表分数logits
         logits = self.lm_head(hidden_states[:, slice_indices, :])
         loss = None
         if labels is not None:
             x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
+            # 对所有有效token位置（y != -100）计算CE并按默认reduction='mean'聚合为标量loss
+            # 该loss会在训练脚本中经 backward() 反传梯度，并由 AdamW 在（梯度累积后）step() 时更新权重
             loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
         return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
     
