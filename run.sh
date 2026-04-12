@@ -15,17 +15,39 @@ export PYTHONPATH="/app:${PYTHONPATH:-}"
 # → /app/out/pretrain_768.pth（MoE 时为 pretrain_768_moe.pth）。
 # 训练断点续训（optimizer 等）写在代码里固定路径 ../checkpoints，对应容器内 /checkpoints（compose 已挂载 ./checkpoints）。
 #
+# 【多卡预训练】（推荐 - 使用 torchrun 启动 DDP）
+# torchrun --nproc_per_node=8 trainer/train_pretrain.py \
+#   --data_path /app/dataset/pretrain_t2t.jsonl \
+#   --save_dir /app/out
+#
+# 【单卡预训练】（仅用于调试）
 # python trainer/train_pretrain.py \
 #   --data_path /app/dataset/pretrain_t2t_mini.jsonl \
 #   --save_dir /app/out
 #
 # 【监督微调 SFT】
+# 【多卡 SFT】（推荐）
+# torchrun --nproc_per_node=8 trainer/train_full_sft.py \
+#   --data_path /app/dataset/sft_t2t.jsonl \
+#   --save_dir /app/out
+#
+# 【单卡 SFT】（仅用于调试）
 # python trainer/train_full_sft.py \
 #   --data_path /app/dataset/sft_t2t_mini.jsonl \
 #   --save_dir /app/out
 #
-# 【推理 / 对话】（权重目录与 --weight 按你实际保存名修改；宿主机直接跑项目根目录时可用 --save_dir out）
-# python eval_llm.py --load_from model --save_dir /app/out --weight full_sft --device cuda
+# 【推理 / 对话】
+# 权重目录由 --save_dir 指定；--weight 为保存时的权重前缀（如 pretrain/full_sft 等）
+# 【预训练模型推理】（续文模式，无对话格式）
+# python eval_llm.py --load_from model --save_dir /app/out --weight pretrain --hidden_size 768
+#
+# 【SFT/RLHF 模型推理】（多轮对话模式，支持 --historys 参数）
+# python eval_llm.py --load_from model --save_dir /app/out --weight full_sft --hidden_size 768 --historys 4
+#
+# 【GPU 监控】
+# hy-smi                    # 单次查看
+# hy-smi -ddmon 1 -cdmon 100  # 持续监控(每1秒刷新)
+# watch -n 1 hy-smi         # watch 方式监控
 #
 # ---------------------------------------------------------------------------
 

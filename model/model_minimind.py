@@ -269,16 +269,14 @@ class MOEFeedForward(nn.Module):
                 # 本 batch 无人选专家 i：数值上 0*param→0，不改变 y；意在让该 expert 的 FFN 参数仍出现在计算图中（如 DDP unused 等），与 gate 路由无关，也不压低该专家被选中概率。
                 y[0, 0] += 0 * sum(p.sum() for p in expert.parameters())
         if self.training and self.config.router_aux_loss_coef > 0:
-            # topk_idx:[B*S,k]；one_hot→[B*S,k,E]，float 后 mean(0) 沿 token 维平均 → load:[k,E]（每个 top-k 槽位上各专家被选中频率）。
-            # 默认 k=1、E=4：load 形如 [1,4]；若 B*S=10880，则 load[0,j]≈ 全 batch 里专家 j 被该槽选中的比例。
+            # 【通俗】每个 token 上 gate+topk 像「派单 / 抢单」：谁被选中谁拿活（one-hot），单槽 k=1 时一单只归一个专家，其余 0。
+            # load：本 batch 里统计出来的各专家「实际接单比例」（硬、频率）；p=scores.mean(0)：门控 softmax 在全部 token 上平均，各专家「门面上给的软概率」。
+            # 辅助项用 load 与 p 逐元相乘再汇总：别让「真派活」和「门以为的概率」长期拧着，减轻所有 token 挤同一专家。Switch 系负载均衡，不是 CE。
             load = F.one_hot(topk_idx, self.config.num_experts).float().mean(0)
-            # --- aux_loss 张量形状（默认 E=num_experts=4、k=num_experts_per_tok=1、B*S 例 10880）---
-            # 1) scores.mean(0)：scores 为 [B*S,E]（例 [10880,4]）→ 对 token 维求均值 → [E]（例 [4]），即各专家路由 softmax 的全局平均概率 p_j。
-            # 2) load * scores.mean(0)：load:[k,E]（例 [1,4]）与 [E] 广播相乘 → 仍为 [k,E]；.sum() 对全部 k·E 个元素求和 → 标量（把各槽、各专家的 f·p 全加在一起）。
-            # 3) * num_experts：再乘 E（例 ×4），与常见 Switch/MoE 写法中「先 sum 再乘 E」的尺度一致。
-            # 4) * router_aux_loss_coef：默认 5e-4，将辅助损失压到与主损失可比的小量级 → 最终 aux_loss 为标量。
-            # 数值例（完全均摊）：p=[.25,.25,.25,.25]，load[0,:]=[.25,.25,.25,.25] → (load*p).sum()=4×0.25²=0.25 → aux_loss=0.25×4×5e-4=5e-4。
-            # 赋值结果：单个标量；在 PyTorch 里即 0 维张量（shape 为 []），不是一维 (1,)——便于与主损失相加并反传到 gate。
+            # 默认 E=4、k=1、coef=router_aux_loss_coef=5e-4。理想四等分时：p=scores.mean(0)≈[.25,.25,.25,.25]，load≈[[.25,.25,.25,.25]]；
+            # 逐元积后 .sum()=(.25)^2×4=0.25；aux=0.25×4×5e-4=5e-4（标量）。
+            # 反传：p 经 softmax 对 gate 可导；topk/one_hot 离散，load 对 gate 无光滑梯度，通常视作常数权重，梯度主要经 p 调 gate，使多 batch 上 p 与「当前 load 统计」逐步对齐、减轻塌缩。
+            # router_aux_loss_coef 须小，避免压过主 CE。
             self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
         else:
             # 推理或 router_aux_loss_coef=0：不算 MoE 辅助损失，数值上为 0，但仍用「标量张量」表示，与上一分支的 aux_loss 同为 shape []。
