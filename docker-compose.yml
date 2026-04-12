@@ -1,0 +1,37 @@
+# MiniMind：构建并常驻容器（run.sh 内 tail -f），训练/推理请 exec 进入后执行。
+# 用法：
+#   docker compose build
+#   docker compose up -d
+#   docker compose exec minimind bash
+#
+# 可选：在项目根目录建 .env 覆盖 BASE_IMAGE，例如：
+#   BASE_IMAGE=harbor.sourcefind.cn:5443/dcu/admin/base/pytorch:2.5.1-ubuntu22.04-dtk25.04.4-1230-py3.10-20260115
+
+services:
+  minimind:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-harbor.sourcefind.cn:5443/dcu/admin/base/pytorch:2.5.1-ubuntu22.04-dtk25.04.4-1230-py3.10-20260115}
+    image: minimind:latest
+    container_name: minimind
+    working_dir: /app
+    stdin_open: true
+    tty: true
+    volumes:
+      # 数据；训练产出权重请用 --save_dir /app/out，对应宿主机项目目录 ./out
+      - ./dataset:/app/dataset
+      - ./out:/app/out
+      # train_* 里 lm_checkpoint 续训默认写 ../checkpoints；WORKDIR=/app 时为容器 /checkpoints
+      - ./checkpoints:/checkpoints
+    ports:
+      - "6001:6001"
+    environment:
+      TZ: Asia/Shanghai
+      PYTHONPATH: /app
+    # DataLoader 多进程时若遇 shm 不足可保留或加大（如 16g）
+    shm_size: "8gb"
+    # 宿主机为 NVIDIA + 已装 nvidia-container-toolkit 时，取消下一行注释以使用 GPU：
+    # gpus: all
+    restart: unless-stopped
