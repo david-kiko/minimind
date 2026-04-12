@@ -39,7 +39,7 @@ export PYTHONPATH="/app:${PYTHONPATH:-}"
 # 【推理 / 对话】
 # 权重目录由 --save_dir 指定；--weight 为保存时的权重前缀（如 pretrain/full_sft 等）
 # 【预训练模型推理】（续文模式，无对话格式）
-# python eval_llm.py --load_from model --save_dir /app/out --weight pretrain --hidden_size 768
+# python eval_llm.py --load_from model --save_dir out --weight pretrain --hidden_size 768
 #
 # 【SFT/RLHF 模型推理】（多轮对话模式，支持 --historys 参数）
 # python eval_llm.py --load_from model --save_dir /app/out --weight full_sft --hidden_size 768 --historys 4
